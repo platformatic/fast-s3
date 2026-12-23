@@ -112,7 +112,8 @@ The [request options](#request-options) are accepted too.
 
 The buffers used to send streams are shared by all the uploads of the process and used again, as allocating
 them for every request keeps the garbage collector busy. Up to 64 MB are kept, and released after 10 seconds
-without uploads.
+without uploads. With a custom `dispatcher`, a stream sent by a single request takes at most 8 MB from them: what
+follows is allocated, and freed as soon as it is sent.
 
 The files opened with `createReadStream()` are read directly in the buffers which are sent, without going through
 the stream: it still emits `end` and `close`, but its `bytesRead` does not change. The streams which were

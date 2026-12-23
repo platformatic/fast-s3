@@ -156,6 +156,12 @@ function readInto (stream: FileStream, buffer: Buffer, offset: number, length: n
   })
 }
 
+/**
+ * Chunks of a body which can be taken from the pool. They are referenced until the response, so a
+ * larger body allocates the others, which are freed as soon as they are sent.
+ */
+export const MAX_POOLED_FRAMES = 32
+
 /** The buffers that a body took from the pool. */
 export interface Frames {
   buffers: Buffer[]
@@ -194,7 +200,7 @@ export async function * awsChunked (source: AsyncIterable<Uint8Array | string> |
     if (frame === undefined) {
       // If there is more content than expected the length does not match anyway, but it must not be lost
       const size = start + (remaining > 0 ? Math.min(remaining, chunkSize) : chunkSize) + 2
-      if (frames !== undefined && !reuse && size === start + chunkSize + 2) {
+      if (frames !== undefined && !reuse && size === start + chunkSize + 2 && frames.buffers.length < MAX_POOLED_FRAMES) {
         frame = acquire(size)
         frames.buffers.push(frame)
       } else {

@@ -1,6 +1,7 @@
 import { after, before, beforeEach, describe, test } from 'node:test'
 import assert from 'node:assert/strict'
 import { Readable } from 'node:stream'
+import { MAX_POOLED_FRAMES } from '../src/body.ts'
 import { acquire, capacity, release, retainedBytes } from '../src/pool.ts'
 import { CaptureServer } from './helpers/capture.ts'
 
@@ -117,5 +118,21 @@ describe('pool', () => {
     server.handler = (req, res) => { res.writeHead(500).end() }
     await assert.rejects(client.putObject({ ...input, Body: chunks(600 * KB), ContentLength: 600 * KB }))
     assert.equal(retainedBytes(), 0)
+  })
+
+  test('a large stream does not keep all its chunks until the response', async (t) => {
+    const sizes = allocations(t)
+    const client = server.client()
+    const frame = 256 * KB + 9
+    await client.putObject({ ...input, Body: chunks(16 * MB, MB), ContentLength: 16 * MB })
+    assert.equal(sizes.filter((size) => size === frame).length, 64, `${sizes}`)
+    // Only the chunks of the pool are referenced until the response, and given back
+    assert.equal(retainedBytes(), MAX_POOLED_FRAMES * frame)
+
+    sizes.length = 0
+    await client.putObject({ ...input, Body: chunks(16 * MB, MB), ContentLength: 16 * MB })
+    assert.equal(sizes.filter((size) => size === frame).length, 64 - MAX_POOLED_FRAMES, `${sizes}`)
+    assert.equal(retainedBytes(), MAX_POOLED_FRAMES * frame)
+    drain()
   })
 })
