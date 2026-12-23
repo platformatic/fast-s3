@@ -114,6 +114,10 @@ The buffers used to send streams are shared by all the uploads of the process an
 them for every request keeps the garbage collector busy. Up to 64 MB are kept, and released after 10 seconds
 without uploads.
 
+The files opened with `createReadStream()` are read directly in the buffers which are sent, without going through
+the stream: it still emits `end` and `close`, but its `bytesRead` does not change. The streams which were
+already read, the ones of a `FileHandle` and the ones with a custom `fs` are read as any other stream.
+
 ### Create presigned URLs
 
 `presign()` creates a URL for any operation, which can be used without credentials until it expires:

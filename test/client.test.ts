@@ -2,7 +2,8 @@ import { after, before, beforeEach, describe, test } from 'node:test'
 import assert from 'node:assert/strict'
 import { once } from 'node:events'
 import { createHmac, hash, randomBytes } from 'node:crypto'
-import { createReadStream, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { close as fsClose, createReadStream, mkdtempSync, open as fsOpen, read as fsRead, rmSync, writeFileSync } from 'node:fs'
+import { open as openFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createServer } from 'node:http'
@@ -456,6 +457,46 @@ describe('request bodies', () => {
     const small = createReadStream(join(dir, '1'))
     await send(small, Buffer.from('a'))
     assert.equal(small.readableHighWaterMark, 65536)
+  })
+
+  test('a file is read without its stream', async () => {
+    respond([200])
+    const data = Buffer.alloc(65537, 'abcdefg')
+    const path = join(dir, '65537')
+    for (const options of [undefined, { start: 10, end: 60_000 }, { autoClose: false }]) {
+      const stream = createReadStream(path, options)
+      const events: string[] = []
+      stream.on('end', () => events.push('end')).on('close', () => events.push('close'))
+      await server.client().putObject({ ...input, Body: stream })
+      assert.ok(decode(server.last().body).data.equals(options?.start === undefined ? data : data.subarray(10, 60_001)))
+      assert.equal(stream.bytesRead, 0)
+      await sleep(20)
+      assert.deepEqual(events, options?.autoClose === false ? ['end'] : ['end', 'close'])
+      stream.destroy()
+    }
+  })
+
+  test('a file with its own way to read is read with its stream', async () => {
+    respond([200])
+    const data = Buffer.alloc(65537, 'abcdefg')
+    const path = join(dir, '65537')
+    const custom = createReadStream(path, { fs: { open: fsOpen, read: fsRead, close: fsClose } })
+    await server.client().putObject({ ...input, Body: custom })
+    assert.ok(decode(server.last().body).data.equals(data))
+    assert.equal(custom.bytesRead, 65537)
+    const handle = await openFile(path)
+    const fromHandle = handle.createReadStream()
+    await server.client().putObject({ ...input, Body: fromHandle })
+    assert.ok(decode(server.last().body).data.equals(data))
+    assert.equal(fromHandle.bytesRead, 65537)
+  })
+
+  test('a file destroyed before it is sent', async () => {
+    respond([200])
+    const stream = createReadStream(join(dir, '65537'))
+    const sent = server.client().putObject({ ...input, Body: stream })
+    stream.destroy(new Error('gone'))
+    await assert.rejects(sent, { message: 'gone' })
   })
 
   test('part of a file', async () => {

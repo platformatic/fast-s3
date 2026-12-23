@@ -1,4 +1,5 @@
-import { fstatSync, ReadStream, statSync } from 'node:fs'
+import fs, { fstatSync, ReadStream, statSync } from 'node:fs'
+import { once } from 'node:events'
 import { finished, Readable } from 'node:stream'
 import type { ChecksumAlgorithmInfo } from './checksums.ts'
 import { acquire } from './pool.ts'
@@ -131,6 +132,30 @@ export function awsChunkedLength (length: number | undefined, checksum: Checksum
   return total
 }
 
+type FileStream = ReadStream & { fd: number | null, start?: number, end?: number }
+
+/**
+ * A stream of a file which nobody has read yet, so that the file can be read without it.
+ * The streams with their own way to read, like the ones of a FileHandle, are read as any other stream.
+ */
+function isUnreadFile (source: unknown): source is FileStream {
+  if (!(source instanceof ReadStream) || source.destroyed || source.readableDidRead || source.readableLength > 0 ||
+    source.readableEncoding !== null || source.listenerCount('data') > 0 || source.listenerCount('readable') > 0) return false
+  const kFs = Object.getOwnPropertySymbols(source).find((symbol) => symbol.description === 'kFs')
+  return kFs !== undefined && (source as any)[kFs] === fs
+}
+
+function readInto (stream: FileStream, buffer: Buffer, offset: number, length: number, position: number | null): Promise<number> {
+  return new Promise((resolve, reject) => {
+    fs.read(stream.fd as number, buffer, offset, length, position, (err, n) => {
+      // Once it is destroyed its descriptor is closed, and what was read could be of another file
+      if (stream.destroyed) reject(stream.errored ?? new Error('The stream was destroyed while it was read'))
+      else if (err != null) reject(err)
+      else resolve(n)
+    })
+  })
+}
+
 /** The buffers that a body took from the pool. */
 export interface Frames {
   buffers: Buffer[]
@@ -164,33 +189,68 @@ export async function * awsChunked (source: AsyncIterable<Uint8Array | string> |
   let frame: Buffer | undefined
   let used = 0
   let remaining = length ?? Infinity
-  for await (const buffer of toBuffers(source, length)) {
-    hasher?.update(buffer)
-    let offset = 0
-    while (offset < buffer.length) {
-      if (frame === undefined) {
-        // If there is more content than expected the length does not match anyway, but it must not be lost
-        const size = start + (remaining > 0 ? Math.min(remaining, chunkSize) : chunkSize) + 2
-        if (frames !== undefined && !reuse && size === start + chunkSize + 2) {
-          frame = acquire(size)
-          frames.buffers.push(frame)
-        } else {
-          frame = Buffer.allocUnsafeSlow(size)
-        }
-      } else if (start + used + 2 === frame.length) {
-        frame = Buffer.concat([frame], start + chunkSize + 2)
+  /** The chunk to fill, which has room for some content. */
+  const current = (): Buffer => {
+    if (frame === undefined) {
+      // If there is more content than expected the length does not match anyway, but it must not be lost
+      const size = start + (remaining > 0 ? Math.min(remaining, chunkSize) : chunkSize) + 2
+      if (frames !== undefined && !reuse && size === start + chunkSize + 2) {
+        frame = acquire(size)
+        frames.buffers.push(frame)
+      } else {
+        frame = Buffer.allocUnsafeSlow(size)
       }
-      const n = Math.min(frame.length - start - used - 2, buffer.length - offset)
-      buffer.copy(frame, start + used, offset, offset + n)
-      offset += n
-      used += n
-      if (used === chunkSize) {
-        frame.write(header(frame.subarray(start, start + chunkSize)), 0, 'latin1')
-        frame.write('\r\n', start + chunkSize, 'latin1')
-        remaining -= chunkSize
-        yield frame
-        if (!reuse) frame = undefined
-        used = 0
+    } else if (start + used + 2 === frame.length) {
+      frame = Buffer.concat([frame], start + chunkSize + 2)
+    }
+    return frame
+  }
+  /** Completes a full chunk. */
+  const complete = (full: Buffer): Buffer => {
+    full.write(header(full.subarray(start, start + chunkSize)), 0, 'latin1')
+    full.write('\r\n', start + chunkSize, 'latin1')
+    remaining -= chunkSize
+    if (!reuse) frame = undefined
+    used = 0
+    return full
+  }
+  if (isUnreadFile(source)) {
+    // The file is read directly in the chunks, without the buffers and the copy of the stream
+    let ended = false
+    try {
+      if (source.pending) await once(source, 'open')
+      let position = source.start ?? null
+      let left = (source.end ?? Infinity) - (source.start ?? 0) + 1
+      while (left > 0) {
+        if (source.destroyed) throw source.errored ?? new Error('The stream was destroyed while it was read')
+        const target = current()
+        const offset = start + used
+        const n = await readInto(source, target, offset, Math.min(target.length - offset - 2, left), position)
+        if (n === 0) break
+        hasher?.update(target.subarray(offset, offset + n))
+        used += n
+        left -= n
+        if (position !== null) position += n
+        if (used === chunkSize) yield complete(target)
+      }
+      // The stream ends as if it was read, which also closes the file
+      ended = true
+      source.push(null)
+      source.resume()
+    } finally {
+      if (!ended) source.destroy()
+    }
+  } else {
+    for await (const buffer of toBuffers(source, length)) {
+      hasher?.update(buffer)
+      let offset = 0
+      while (offset < buffer.length) {
+        const target = current()
+        const n = Math.min(target.length - start - used - 2, buffer.length - offset)
+        buffer.copy(target, start + used, offset, offset + n)
+        offset += n
+        used += n
+        if (used === chunkSize) yield complete(target)
       }
     }
   }
