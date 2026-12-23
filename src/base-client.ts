@@ -4,7 +4,7 @@ import { Readable } from 'node:stream'
 import { Agent } from 'undici'
 import type { Dispatcher } from 'undici'
 import { awsChunked, awsChunkedLength, prepareBody, toBuffers } from './body.ts'
-import type { PreparedBody } from './body.ts'
+import type { Frames, PreparedBody } from './body.ts'
 import { ChecksumRegistry } from './checksums.ts'
 import type { ChecksumAlgorithmInfo, Hasher } from './checksums.ts'
 import { resolveConfig } from './config.ts'
@@ -21,6 +21,7 @@ import {
   PATH_BUCKET, PATH_KEY, PATH_WRITE_GET_OBJECT_RESPONSE
 } from './operation.ts'
 import type { AnyOperation, Operation } from './operation.ts'
+import { release } from './pool.ts'
 import { classifyError, CLIENT_ERROR, CLOCK_SKEW_CODES, parseRetryAfter, RateLimiter, RetryPolicy, THROTTLING, TRANSIENT } from './retry.ts'
 import { encodePath } from './serde.ts'
 import {
@@ -283,6 +284,7 @@ class Call {
   /** Set once the body is ready, to not compute it again. */
   #algorithm: ChecksumAlgorithmInfo | undefined
   #checksum = ''
+  #frames: Frames | undefined
   #payloadHash = ''
 
   constructor (client: BaseClient, op: AnyOperation, input: any, options: RequestOptions | undefined, resolve: (output: any) => void, reject: (error: unknown) => void) {
@@ -407,7 +409,7 @@ class Call {
     } else if (chunked || signChunks) {
       const algorithm = chunked ? this.#algorithm! : undefined
       // The signature of the chunks depends on the one of the request
-      if (!signChunks) payload = awsChunked(body.stream!, algorithm, { length: body.length, reuse: client.ownDispatcher })
+      if (!signChunks) payload = awsChunked(body.stream!, algorithm, { length: body.length, reuse: client.ownDispatcher, frames: this.#newFrames() })
       const length = awsChunkedLength(body.length, algorithm, signChunks)
       if (length !== undefined) h.push('content-length', '' + length)
       if (body.length !== undefined) h.push('x-amz-decoded-content-length', '' + body.length)
@@ -448,7 +450,8 @@ class Call {
         payload = awsChunked(body.stream!, chunked ? this.#algorithm : undefined, {
           length: body.length,
           signer: new ChunkSigner(endpoint.signer, credentials, time, signature),
-          reuse: client.ownDispatcher
+          reuse: client.ownDispatcher,
+          frames: this.#newFrames()
         })
       }
     } else if (chunked) {
@@ -559,7 +562,18 @@ class Call {
     this.#succeed(output)
   }
 
+  /** The buffers of the chunks of this attempt. Those of a failed one are never used again. */
+  #newFrames (): Frames | undefined {
+    this.#frames = this.#client.ownDispatcher ? undefined : { buffers: [], complete: false }
+    return this.#frames
+  }
+
   #succeed (output: any): void {
+    // The service has answered after reading the whole body, which then is not referenced by any pending write
+    const frames = this.#frames
+    if (frames?.complete === true) {
+      for (const buffer of frames.buffers) release(buffer)
+    }
     const { retry, limiter } = this.#client
     retry.success(this.#attempts)
     if (limiter !== null) limiter.update(false)

@@ -1,6 +1,7 @@
 import { Readable } from 'node:stream'
 import type { BaseClient } from './base-client.ts'
 import { prepareBody, toBuffers } from './body.ts'
+import { acquire, capacity, release } from './pool.ts'
 import {
   AbortMultipartUpload, CompleteMultipartUpload, CreateMultipartUpload, PutObject, PutObjectTagging, UploadPart
 } from './generated/operations.ts'
@@ -44,7 +45,7 @@ const MAX_PARTS = 10_000
 interface Part {
   data: Buffer
   last: boolean
-  /** Gives the memory back, once the part has been uploaded. */
+  /** Gives the memory back, once the part has been uploaded. It must not be called if the upload failed. */
   release: () => void
 }
 
@@ -56,13 +57,12 @@ function * splitBuffer (data: Buffer, partSize: number): Generator<Part> {
 }
 
 /**
- * Splits a stream in parts. The content is copied in buffers of the size of a part, which are recycled.
+ * Splits a stream in parts. The content is copied in buffers of the size of a part, which are given back
+ * once the part has been uploaded.
  * Nothing is allocated until the stream is known to be longer than a part: what was read is only kept,
  * so that a small object does not pay for a buffer which is thousands of times its size.
  */
 async function * splitStream (source: AsyncIterable<Buffer>, partSize: number): AsyncGenerator<Part> {
-  const release = (): void => {}
-  const pool: Buffer[] = []
   let pending: Buffer[] | undefined = []
   let current: Buffer | undefined
   let used = 0
@@ -74,20 +74,17 @@ async function * splitStream (source: AsyncIterable<Buffer>, partSize: number): 
         used += chunk.length
         continue
       }
-      current = Buffer.allocUnsafeSlow(partSize)
-      let copied = 0
-      for (const buffer of pending) copied += buffer.copy(current, copied)
+      current = join(pending, partSize)
       pending = undefined
     }
     let offset = 0
     while (offset < chunk.length) {
       if (current !== undefined && used === partSize) {
-        const data: Buffer = current
-        yield { data, last: false, release: () => { pool.push(data) } }
+        yield pooled(current, partSize, false)
         current = undefined
       }
       if (current === undefined) {
-        current = pool.pop() ?? Buffer.allocUnsafeSlow(partSize)
+        current = acquire(partSize)
         used = 0
       }
       const n = chunk.copy(current, used, offset, offset + partSize - used)
@@ -95,12 +92,25 @@ async function * splitStream (source: AsyncIterable<Buffer>, partSize: number): 
       offset += n
     }
   }
-  if (pending !== undefined) {
+  if (pending === undefined) {
+    yield pooled(current!, used, true)
+  } else if (pending.length <= 1) {
     // A single chunk is sent as it is
-    yield { data: pending.length === 1 ? pending[0]! : Buffer.concat(pending, used), last: true, release }
-    return
+    yield { data: pending[0] ?? Buffer.alloc(0), last: true, release: () => {} }
+  } else {
+    yield pooled(join(pending, capacity(used, partSize)), used, true)
   }
-  yield { data: current!.subarray(0, used), last: true, release }
+}
+
+function join (chunks: Buffer[], size: number): Buffer {
+  const buffer = acquire(size)
+  let copied = 0
+  for (const chunk of chunks) copied += chunk.copy(buffer, copied)
+  return buffer
+}
+
+function pooled (buffer: Buffer, used: number, last: boolean): Part {
+  return { data: used === buffer.length ? buffer : buffer.subarray(0, used), last, release: () => { release(buffer) } }
 }
 
 const CHECKSUMS = [
@@ -156,6 +166,7 @@ export async function upload (client: BaseClient, input: UploadInput, options: U
   if (first.last) {
     // The checksum of the whole object can be used only here
     const result = await client.send(PutObject, { ...params as UploadInput, Body: first.data }, requestOptions)
+    first.release()
     onProgress?.({ Bucket, Key, loaded: first.data.length, total: first.data.length, part: 1 })
     const endpoint = client.endpoint(PutObject, input)
     return await finish(result, `${endpoint.origin}${endpoint.basePath}/${encodePath(Key)}`)

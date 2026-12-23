@@ -1,6 +1,7 @@
 import { fstatSync, ReadStream, statSync } from 'node:fs'
 import { finished, Readable } from 'node:stream'
 import type { ChecksumAlgorithmInfo } from './checksums.ts'
+import { acquire } from './pool.ts'
 import { toBuffer } from './serde.ts'
 import type { ChunkSigner } from './signer.ts'
 
@@ -130,6 +131,13 @@ export function awsChunkedLength (length: number | undefined, checksum: Checksum
   return total
 }
 
+/** The buffers that a body took from the pool. */
+export interface Frames {
+  buffers: Buffer[]
+  /** Whether the whole body was produced. */
+  complete: boolean
+}
+
 export interface AwsChunkedOptions {
   /** Length of the content if known, to not allocate more memory than needed. */
   length?: number | undefined
@@ -137,6 +145,8 @@ export interface AwsChunkedOptions {
   signer?: ChunkSigner | undefined
   /** Use the same buffer for all the chunks. Each one must have been sent before asking for the next. */
   reuse?: boolean | undefined
+  /** Takes the buffers of the chunks from the pool, when they are not reused. Who sends the body gives them back. */
+  frames?: Frames | undefined
   chunkSize?: number | undefined
 }
 
@@ -146,7 +156,7 @@ export interface AwsChunkedOptions {
  * The content is copied in chunks of a fixed size, to reduce both the overhead and the number of writes.
  */
 export async function * awsChunked (source: AsyncIterable<Uint8Array | string> | Blob, checksum: ChecksumAlgorithmInfo | undefined, options: AwsChunkedOptions = {}): AsyncGenerator<Buffer, void, undefined> {
-  const { length, signer, reuse = false, chunkSize = CHUNK } = options
+  const { length, signer, reuse = false, frames, chunkSize = CHUNK } = options
   const header = (data: Buffer): string =>
     data.length.toString(16) + (signer === undefined ? '' : CHUNK_SIGNATURE + signer.chunk(data)) + '\r\n'
   const start = chunkSize.toString(16).length + (signer === undefined ? 0 : CHUNK_SIGNATURE.length + SIGNATURE_LENGTH) + 2
@@ -160,7 +170,13 @@ export async function * awsChunked (source: AsyncIterable<Uint8Array | string> |
     while (offset < buffer.length) {
       if (frame === undefined) {
         // If there is more content than expected the length does not match anyway, but it must not be lost
-        frame = Buffer.allocUnsafeSlow(start + (remaining > 0 ? Math.min(remaining, chunkSize) : chunkSize) + 2)
+        const size = start + (remaining > 0 ? Math.min(remaining, chunkSize) : chunkSize) + 2
+        if (frames !== undefined && !reuse && size === start + chunkSize + 2) {
+          frame = acquire(size)
+          frames.buffers.push(frame)
+        } else {
+          frame = Buffer.allocUnsafeSlow(size)
+        }
       } else if (start + used + 2 === frame.length) {
         frame = Buffer.concat([frame], start + chunkSize + 2)
       }
@@ -192,4 +208,5 @@ export async function * awsChunked (source: AsyncIterable<Uint8Array | string> |
   }
   last.push(Buffer.from(end + '\r\n'))
   yield Buffer.concat(last)
+  if (frames !== undefined) frames.complete = true
 }

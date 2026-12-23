@@ -110,6 +110,10 @@ Content smaller than a part is sent with a single request. If a part fails the m
 
 The [request options](#request-options) are accepted too.
 
+The buffers used to send streams are shared by all the uploads of the process and used again, as allocating
+them for every request keeps the garbage collector busy. Up to 64 MB are kept, and released after 10 seconds
+without uploads.
+
 ### Create presigned URLs
 
 `presign()` creates a URL for any operation, which can be used without credentials until it expires:
