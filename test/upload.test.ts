@@ -84,6 +84,36 @@ describe('upload', () => {
     assert.equal(server.last().body.length, 0)
   })
 
+  test('a stream which fits in a part does not allocate one', async (t) => {
+    const sizes: number[] = []
+    const allocUnsafeSlow = Buffer.allocUnsafeSlow
+    t.mock.method(Buffer, 'allocUnsafeSlow', (size: number) => {
+      sizes.push(size)
+      return allocUnsafeSlow(size)
+    })
+    const chunk = big.subarray(0, 1000)
+    await server.client().upload({ ...input, Body: Readable.from([chunk]) }, { partSize: 16 * MB })
+    assert.ok(server.last().body.equals(chunk))
+    await server.client().upload({ ...input, Body: Readable.from([chunk, Buffer.alloc(0), chunk, chunk]) }, { partSize: 16 * MB })
+    assert.ok(server.last().body.equals(Buffer.concat([chunk, chunk, chunk])))
+    assert.equal(server.requests.length, 2)
+    assert.deepEqual(sizes.filter((size) => size >= 5 * MB), [])
+  })
+
+  test('a stream is split exactly at the size of a part', async () => {
+    const chunks = (data: Buffer): Readable =>
+      Readable.from((function * () { for (let i = 0; i < data.length; i += 70_001) yield data.subarray(i, i + 70_001) })())
+    await server.client().upload({ ...input, Body: chunks(big.subarray(0, 5 * MB)) })
+    assert.equal(server.requests.length, 1)
+    assert.ok(server.last().body.equals(big.subarray(0, 5 * MB)))
+
+    server.requests = []
+    await server.client().upload({ ...input, Body: chunks(big.subarray(0, 5 * MB + 1)) })
+    assert.deepEqual([...parts.keys()].sort(), [1, 2])
+    assert.ok(parts.get(1)!.equals(big.subarray(0, 5 * MB)))
+    assert.ok(parts.get(2)!.equals(big.subarray(5 * MB, 5 * MB + 1)))
+  })
+
   test('the concurrency is limited', async () => {
     await server.client().upload({ ...input, Body: big }, { queueSize: 2 })
     assert.equal(maxActive, 2)

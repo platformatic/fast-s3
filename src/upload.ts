@@ -55,13 +55,30 @@ function * splitBuffer (data: Buffer, partSize: number): Generator<Part> {
   }
 }
 
-/** Copies a stream in buffers of the size of a part, which are recycled. */
+/**
+ * Splits a stream in parts. The content is copied in buffers of the size of a part, which are recycled.
+ * Nothing is allocated until the stream is known to be longer than a part: what was read is only kept,
+ * so that a small object does not pay for a buffer which is thousands of times its size.
+ */
 async function * splitStream (source: AsyncIterable<Buffer>, partSize: number): AsyncGenerator<Part> {
+  const release = (): void => {}
   const pool: Buffer[] = []
+  let pending: Buffer[] | undefined = []
   let current: Buffer | undefined
   let used = 0
   // A full buffer is emitted only when there is more data, to know which one is the last
   for await (const chunk of source) {
+    if (pending !== undefined) {
+      if (used + chunk.length <= partSize) {
+        if (chunk.length > 0) pending.push(chunk)
+        used += chunk.length
+        continue
+      }
+      current = Buffer.allocUnsafeSlow(partSize)
+      let copied = 0
+      for (const buffer of pending) copied += buffer.copy(current, copied)
+      pending = undefined
+    }
     let offset = 0
     while (offset < chunk.length) {
       if (current !== undefined && used === partSize) {
@@ -78,7 +95,12 @@ async function * splitStream (source: AsyncIterable<Buffer>, partSize: number): 
       offset += n
     }
   }
-  yield { data: current === undefined ? Buffer.alloc(0) : current.subarray(0, used), last: true, release: () => {} }
+  if (pending !== undefined) {
+    // A single chunk is sent as it is
+    yield { data: pending.length === 1 ? pending[0]! : Buffer.concat(pending, used), last: true, release }
+    return
+  }
+  yield { data: current!.subarray(0, used), last: true, release }
 }
 
 const CHECKSUMS = [
