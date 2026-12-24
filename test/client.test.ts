@@ -518,6 +518,10 @@ describe('request bodies', () => {
     respond([200])
     await server.client().putObject({ ...input, Body: Readable.from(['a']), ContentEncoding: 'gzip' })
     assert.equal(server.last().headers['content-encoding'], 'gzip,aws-chunked')
+    await server.client().putObject({ ...input, Body: Readable.from(['a']), ContentEncoding: '' })
+    assert.equal(server.last().headers['content-encoding'], 'aws-chunked')
+    await server.client().putObject({ ...input, Body: Readable.from(['a']), Metadata: { 'removed-header': 'content-encoding' } })
+    assert.equal(server.last().headers['content-encoding'], 'aws-chunked')
   })
 
   test('errors of the source', async () => {

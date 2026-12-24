@@ -262,6 +262,13 @@ function hasChecksum (headers: string[]): boolean {
   return false
 }
 
+function findHeader (headers: string[], name: string): number {
+  for (let i = 0; i < headers.length; i += 2) {
+    if (headers[i] === name) return i
+  }
+  return -1
+}
+
 /** The state of an operation across all its attempts. */
 class Call {
   #client: BaseClient
@@ -414,9 +421,9 @@ class Call {
       if (length !== undefined) h.push('content-length', '' + length)
       if (body.length !== undefined) h.push('x-amz-decoded-content-length', '' + body.length)
       if (algorithm !== undefined) h.push('x-amz-trailer', algorithm.header)
-      const i = h.indexOf('content-encoding')
+      const i = findHeader(h, 'content-encoding')
       if (i === -1) h.push('content-encoding', 'aws-chunked')
-      else h[i + 1] += ',aws-chunked'
+      else h[i + 1] = h[i + 1] === '' ? 'aws-chunked' : h[i + 1] + ',aws-chunked'
       this.#payloadHash = !signChunks ? STREAMING_PAYLOAD : chunked ? STREAMING_SIGNED_PAYLOAD_TRAILER : STREAMING_SIGNED_PAYLOAD
     } else {
       payload = toBuffers(body.stream!, body.length)
