@@ -7,9 +7,12 @@ import { awsChunked, awsChunkedLength, prepareBody, toBuffers } from './body.ts'
 import type { Frames, PreparedBody } from './body.ts'
 import { ChecksumRegistry } from './checksums.ts'
 import type { ChecksumAlgorithmInfo, Hasher } from './checksums.ts'
+import type { S3Client } from './client.ts'
 import { resolveConfig } from './config.ts'
 import type { ResolvedConfig } from './config.ts'
 import { CredentialsCache, defaultProvider } from './credentials.ts'
+import { operationChannel, publishSettled } from './diagnostic.ts'
+import type { OperationEvent } from './diagnostic.ts'
 import { isValidHostLabel, parseArn } from './endpoint-functions.ts'
 import { resolveEndpoint } from './endpoints.ts'
 import { ChecksumMismatchError, S3ServiceError } from './errors.ts'
@@ -114,6 +117,36 @@ export class BaseClient {
 
   /** Executes an operation. Prefer the corresponding method. */
   send<I, O> (operation: Operation<I, O>, input: I, options?: RequestOptions): Promise<O> {
+    if (operationChannel.hasSubscribers) return this.#trace(operation, input, options)
+    return this.#execute(operation, input, options)
+  }
+
+  #trace<I, O> (operation: Operation<I, O>, input: I, options: RequestOptions | undefined): Promise<O> {
+    const context: OperationEvent = { client: this as unknown as S3Client, operation: operation.name, input, options }
+    return new Promise((resolve, reject) => {
+      let ended = false
+      const settled = (failed: boolean): void => {
+        // An operation can settle before the end, such as when the input is invalid
+        if (ended) publishSettled(operationChannel, context, failed)
+        else queueMicrotask(() => { publishSettled(operationChannel, context, failed) })
+      }
+      const onError = (error: unknown): void => {
+        context.error = error
+        settled(true)
+        reject(error)
+      }
+      const call = new Call(this, operation, input, options, (output: O) => {
+        context.result = output
+        settled(false)
+        resolve(output)
+      }, onError)
+      operationChannel.start.runStores(context, startCall, undefined, call, onError)
+      operationChannel.end.publish(context)
+      ended = true
+    })
+  }
+
+  #execute<I, O> (operation: Operation<I, O>, input: I, options: RequestOptions | undefined): Promise<O> {
     return new Promise((resolve, reject) => {
       new Call(this, operation, input, options, resolve, reject).start()
     })
@@ -253,6 +286,14 @@ export function routeHost (operation: AnyOperation, input: any): string {
   if (operation.path !== PATH_WRITE_GET_OBJECT_RESPONSE) return ''
   if (!isValidHostLabel(input.RequestRoute, false)) throw new TypeError('The "RequestRoute" parameter must be a valid host name')
   return input.RequestRoute + '.'
+}
+
+function startCall (call: Call, onError: (error: unknown) => void): void {
+  try {
+    call.start()
+  } catch (err) {
+    onError(err)
+  }
 }
 
 function hasChecksum (headers: string[]): boolean {

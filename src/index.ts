@@ -1,5 +1,7 @@
 export { S3Client } from './client.ts'
 export type { OperationInput, OperationName } from './client.ts'
+export { operationChannel, uploadChannel } from './diagnostic.ts'
+export type { OperationEvent, UploadEvent } from './diagnostic.ts'
 export { ChecksumMismatchError, S3ServiceError } from './errors.ts'
 export type { ErrorResponse } from './errors.ts'
 export { EndpointError } from './endpoint-functions.ts'

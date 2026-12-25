@@ -22,6 +22,7 @@ the AWS SDK, see [Performance](#performance).
   - [Use an S3-compatible service](#use-an-s3-compatible-service)
   - [Use a proxy or a mock](#use-a-proxy-or-a-mock)
   - [Observe or change the requests](#observe-or-change-the-requests)
+  - [Trace the operations](#trace-the-operations)
   - [Migrate from the AWS SDK v3](#migrate-from-the-aws-sdk-v3)
   - [Migrate from the AWS SDK v2](#migrate-from-the-aws-sdk-v2)
 - [Reference](#reference)
@@ -293,6 +294,42 @@ const s3 = new S3Client({
   }
 })
 ```
+
+### Trace the operations
+
+Each operation is published on the `plt:fast-s3:operation`
+[tracing channel](https://nodejs.org/api/diagnostics_channel.html#class-tracingchannel), once for all its attempts.
+Each call to `upload()` is published on `plt:fast-s3:upload`. When there are no subscribers nothing is published:
+
+```ts
+import { tracingChannel } from 'node:diagnostics_channel'
+
+tracingChannel('plt:fast-s3:operation').subscribe({
+  start ({ operation, input }) {
+    console.log('start', operation, input.Bucket, input.Key)
+  },
+  asyncEnd ({ operation, result, error }) {
+    const { requestId, attempts } = (error ?? result).$metadata ?? {}
+    console.log('end', operation, requestId, attempts, error?.name)
+  }
+})
+```
+
+| Field | Description |
+| --- | --- |
+| `client` | The `S3Client` |
+| `operation` | Name of the operation in the API of S3, such as `GetObject` |
+| `input` | The input of the operation |
+| `options` | The [request options](#request-options) |
+| `result` | The output, when the operation succeeds. Its `$metadata` has the request ID and the number of attempts |
+| `error` | The error, when the operation fails. The errors returned by the service have `$metadata` too |
+
+The events of `plt:fast-s3:upload` have `client`, `input`, `options`, `result` and `error`.
+
+The HTTP requests of an operation run in its context, and the operations sent by `upload()` run in the context of
+the upload. With `bindStore()`, the spans of the requests can be children of the span of the operation, and the
+spans of the operations children of the one of the upload. The channels are exported as `operationChannel` and
+`uploadChannel` too.
 
 ### Migrate from the AWS SDK v3
 
