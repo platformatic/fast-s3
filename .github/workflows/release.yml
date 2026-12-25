@@ -56,12 +56,24 @@ jobs:
           printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
       - name: Push changes
         run: git push origin "HEAD:$GITHUB_REF"
-      # Uses trusted publishing, which also adds the provenance when the repository is public
-      - name: Publish to NPM
-        run: npm publish --access public --tag ${{ inputs.prerelease && 'next' || 'latest' }}
-      - name: Create release notes
+      # Uses trusted publishing, which is only allowed to stage: the version is not installable until a maintainer
+      # approves it with 2FA, on npmjs.com or with "npm stage approve"
+      - name: Stage on NPM
+        run: npm stage publish --access public --tag ${{ inputs.prerelease && 'next' || 'latest' }}
+      # A draft, to publish once the staged version is approved
+      - name: Create draft release notes
         env:
           GITHUB_TOKEN: ${{ github.token }}
           RELEASE_VERSION: ${{ steps.bump.outputs.version }}
         run: |
-          npx --yes @matteo.collina/release-notes@0.7.0 -t "v$RELEASE_VERSION" -r fast-s3 -o platformatic -c "$(git rev-parse HEAD)" ${{ inputs.prerelease && '-p --no-latest' || '' }}
+          npx --yes @matteo.collina/release-notes@0.7.0 -d -t "v$RELEASE_VERSION" -r fast-s3 -o platformatic -c "$(git rev-parse HEAD)" ${{ inputs.prerelease && '-p --no-latest' || '' }}
+      - name: Explain how to complete the release
+        env:
+          RELEASE_VERSION: ${{ steps.bump.outputs.version }}
+        run: |
+          {
+            echo "### v$RELEASE_VERSION is staged, not published"
+            echo
+            echo '1. Approve it in the "Staged Packages" tab of the npm account settings, or with `npm stage list @platformatic/fast-s3` and `npm stage approve <stage-id>`'
+            echo "2. Publish the draft release v$RELEASE_VERSION on GitHub"
+          } >> "$GITHUB_STEP_SUMMARY"
