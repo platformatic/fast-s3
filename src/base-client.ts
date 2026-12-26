@@ -1,7 +1,9 @@
 import { setTimeout as sleep } from 'node:timers/promises'
 import { hash } from 'node:crypto'
 import { Readable } from 'node:stream'
-import { Agent } from 'undici'
+// Not from the index of undici: it loads all of it, and it replaces the dispatcher of the global fetch() of Node.js
+import apiRequest from 'undici/lib/api/api-request.js'
+import Agent from 'undici/lib/dispatcher/agent.js'
 import type { Dispatcher } from 'undici'
 import { awsChunked, awsChunkedLength, prepareBody, toBuffers } from './body.ts'
 import type { Frames, PreparedBody } from './body.ts'
@@ -110,6 +112,8 @@ export class BaseClient {
       connect: { timeout: options.connectTimeout ?? 10_000 },
       allowH2: false
     })
+    // It is the index of undici that adds request() to its dispatchers
+    this.dispatcher.request ??= apiRequest
   }
 
   /** Executes an operation. Prefer the corresponding method. */
