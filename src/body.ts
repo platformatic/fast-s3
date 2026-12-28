@@ -2,7 +2,7 @@ import fs, { fstatSync, ReadStream, statSync } from 'node:fs'
 import { once } from 'node:events'
 import { finished, Readable } from 'node:stream'
 import type { ChecksumAlgorithmInfo } from './checksums.ts'
-import { acquire } from './pool.ts'
+import { acquire, release } from './pool.ts'
 import { toBuffer } from './serde.ts'
 import type { ChunkSigner } from './signer.ts'
 
@@ -191,8 +191,10 @@ export async function * awsChunked (source: AsyncIterable<Uint8Array | string> |
   const header = (data: Buffer): string =>
     data.length.toString(16) + (signer === undefined ? '' : CHUNK_SIGNATURE + signer.chunk(data)) + '\r\n'
   const start = chunkSize.toString(16).length + (signer === undefined ? 0 : CHUNK_SIGNATURE.length + SIGNATURE_LENGTH) + 2
+  const frameSize = start + chunkSize + 2
   const hasher = checksum?.create()
   let frame: Buffer | undefined
+  let pooled: Buffer | undefined
   let used = 0
   let remaining = length ?? Infinity
   /** The chunk to fill, which has room for some content. */
@@ -200,14 +202,16 @@ export async function * awsChunked (source: AsyncIterable<Uint8Array | string> |
     if (frame === undefined) {
       // If there is more content than expected the length does not match anyway, but it must not be lost
       const size = start + (remaining > 0 ? Math.min(remaining, chunkSize) : chunkSize) + 2
-      if (frames !== undefined && !reuse && size === start + chunkSize + 2 && frames.buffers.length < MAX_POOLED_FRAMES) {
+      if (frames !== undefined && !reuse && size === frameSize && frames.buffers.length < MAX_POOLED_FRAMES) {
         frame = acquire(size)
         frames.buffers.push(frame)
+      } else if (reuse && size === frameSize) {
+        frame = pooled = acquire(size)
       } else {
         frame = Buffer.allocUnsafeSlow(size)
       }
     } else if (start + used + 2 === frame.length) {
-      frame = Buffer.concat([frame], start + chunkSize + 2)
+      frame = Buffer.concat([frame], frameSize)
     }
     return frame
   }
@@ -274,5 +278,7 @@ export async function * awsChunked (source: AsyncIterable<Uint8Array | string> |
   }
   last.push(Buffer.from(end + '\r\n'))
   yield Buffer.concat(last)
+  // Released only on completion, as an interrupted iteration may still have a write in flight
+  if (pooled !== undefined) release(pooled)
   if (frames !== undefined) frames.complete = true
 }

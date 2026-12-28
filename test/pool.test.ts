@@ -1,8 +1,9 @@
 import { after, before, beforeEach, describe, test } from 'node:test'
 import assert from 'node:assert/strict'
 import { Readable } from 'node:stream'
-import { MAX_POOLED_FRAMES } from '../src/body.ts'
+import { awsChunked, MAX_POOLED_FRAMES } from '../src/body.ts'
 import { acquire, capacity, release, retainedBytes } from '../src/pool.ts'
+import { decode } from './helpers/aws-chunked.ts'
 import { CaptureServer } from './helpers/capture.ts'
 
 const server = new CaptureServer()
@@ -13,9 +14,11 @@ const KB = 1024
 const MB = 1024 * KB
 const input = { Bucket: 'bucket', Key: 'key' }
 
+const FRAME = 256 * KB + 9
+
 /** Empties the pool, which is shared by all the tests. */
 function drain (): void {
-  for (const size of [64 * KB, 256 * KB, MB, 5 * MB, 16 * MB, 64 * MB]) {
+  for (const size of [64 * KB, 256 * KB, FRAME, MB, 5 * MB, 16 * MB, 64 * MB]) {
     while (retainedBytes() > 0) {
       const before = retainedBytes()
       acquire(size)
@@ -34,8 +37,8 @@ function allocations (t: { mock: any }): number[] {
   return sizes
 }
 
-const chunks = (size: number, chunk = 100 * KB): Readable =>
-  Readable.from((function * () { for (let i = 0; i < size; i += chunk) yield Buffer.alloc(Math.min(chunk, size - i), 'x') })())
+const chunks = (size: number, chunk = 100 * KB, fill = 'x'): Readable =>
+  Readable.from((function * () { for (let i = 0; i < size; i += chunk) yield Buffer.alloc(Math.min(chunk, size - i), fill) })())
 
 describe('pool', () => {
   beforeEach(() => {
@@ -123,16 +126,64 @@ describe('pool', () => {
   test('a large stream does not keep all its chunks until the response', async (t) => {
     const sizes = allocations(t)
     const client = server.client()
-    const frame = 256 * KB + 9
     await client.putObject({ ...input, Body: chunks(16 * MB, MB), ContentLength: 16 * MB })
-    assert.equal(sizes.filter((size) => size === frame).length, 64, `${sizes}`)
+    assert.equal(sizes.filter((size) => size === FRAME).length, 64, `${sizes}`)
     // Only the chunks of the pool are referenced until the response, and given back
-    assert.equal(retainedBytes(), MAX_POOLED_FRAMES * frame)
+    assert.equal(retainedBytes(), MAX_POOLED_FRAMES * FRAME)
 
     sizes.length = 0
     await client.putObject({ ...input, Body: chunks(16 * MB, MB), ContentLength: 16 * MB })
-    assert.equal(sizes.filter((size) => size === frame).length, 64 - MAX_POOLED_FRAMES, `${sizes}`)
-    assert.equal(retainedBytes(), MAX_POOLED_FRAMES * frame)
+    assert.equal(sizes.filter((size) => size === FRAME).length, 64 - MAX_POOLED_FRAMES, `${sizes}`)
+    assert.equal(retainedBytes(), MAX_POOLED_FRAMES * FRAME)
     drain()
+  })
+
+  test('the reused chunk buffer is shared across requests with the default dispatcher', async (t) => {
+    const sizes = allocations(t)
+    const client = server.client({ endpoint: `http://127.0.0.1:${server.port}`, dispatcher: undefined })
+    try {
+      for (const fill of ['a', 'b', 'c']) {
+        await client.putObject({ ...input, Body: chunks(600 * KB, 100 * KB, fill), ContentLength: 600 * KB })
+        assert.ok(decode(server.last().body).data.equals(Buffer.alloc(600 * KB, fill)))
+      }
+      await client.putObject({ ...input, Body: chunks(KB, KB, 'd') })
+      assert.ok(decode(server.last().body).data.equals(Buffer.alloc(KB, 'd')))
+      assert.equal(sizes.filter((size) => size === FRAME).length, 1, `${sizes}`)
+      assert.equal(retainedBytes(), FRAME)
+      drain()
+
+      await client.putObject({ ...input, Body: chunks(100 * KB), ContentLength: 100 * KB })
+      assert.equal(retainedBytes(), 0)
+
+      server.handler = (req, res) => { res.writeHead(500).end() }
+      await assert.rejects(client.putObject({ ...input, Body: chunks(600 * KB), ContentLength: 600 * KB }))
+      assert.equal(retainedBytes(), FRAME)
+      drain()
+    } finally {
+      await client.destroy()
+    }
+  })
+
+  test('an interrupted reused chunk buffer is not returned to the pool', async () => {
+    const iter = awsChunked(chunks(600 * KB), undefined, { length: 600 * KB, reuse: true })
+    assert.equal((await iter.next()).done, false)
+    await iter.return(undefined)
+    assert.equal(retainedBytes(), 0)
+
+    const final = awsChunked(chunks(100 * KB), undefined, { reuse: true })
+    assert.equal((await final.next()).done, false)
+    await final.return(undefined)
+    assert.equal(retainedBytes(), 0)
+  })
+
+  test('a reused chunk buffer is not returned to the pool on source error', async () => {
+    const failing = Readable.from((async function * () { yield Buffer.alloc(300 * KB, 'a'); throw new Error('boom') })())
+    await assert.rejects(async () => { for await (const _ of awsChunked(failing, undefined, { reuse: true })); }, /boom/)
+    assert.equal(retainedBytes(), 0)
+  })
+
+  test('a grown chunk buffer is not returned to the pool', async () => {
+    for await (const _ of awsChunked(chunks(600 * KB), undefined, { length: 100 * KB, reuse: true }));
+    assert.equal(retainedBytes(), 0)
   })
 })

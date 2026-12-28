@@ -12,6 +12,7 @@ import { pipeline } from 'node:stream/promises'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { crc32 } from 'node:zlib'
 import { SelectObjectContentCommand } from '@aws-sdk/client-s3'
+import { decode } from './helpers/aws-chunked.ts'
 import { CaptureServer, credentials } from './helpers/capture.ts'
 import { ChecksumMismatchError, NoSuchKey, S3Client, S3ServiceError } from '../src/index.ts'
 import type { S3ClientOptions } from '../src/index.ts'
@@ -252,20 +253,6 @@ describe('checksums', () => {
 describe('request bodies', () => {
   const dir = mkdtempSync(join(tmpdir(), 'fast-s3-'))
   after(() => rmSync(dir, { recursive: true }))
-
-  /** Decodes aws-chunked, verifying the framing. */
-  function decode (body: Buffer): { data: Buffer, trailer: string } {
-    const chunks: Buffer[] = []
-    for (let i = 0; ;) {
-      const eol = body.indexOf('\r\n', i)
-      const size = parseInt(body.toString('latin1', i, eol), 16)
-      i = eol + 2
-      if (size === 0) return { data: Buffer.concat(chunks), trailer: body.toString('latin1', i) }
-      chunks.push(body.subarray(i, i + size))
-      assert.equal(body.toString('latin1', i + size, i + size + 2), '\r\n')
-      i += size + 2
-    }
-  }
 
   for (const size of [0, 1, 65537, 262143, 262144, 262145, 524288, 1_000_000]) {
     const data = Buffer.alloc(size, 'abcdefg')
